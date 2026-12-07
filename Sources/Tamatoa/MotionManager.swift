@@ -7,7 +7,9 @@
 
 import SwiftUI
 import CoreMotion
+import simd
 
+@MainActor
 public class MotionManager: ObservableObject {
     @Published public private(set) var yaw: CGFloat = 0
     @Published public private(set) var pitch: CGFloat = 0
@@ -35,7 +37,7 @@ public class MotionManager: ObservableObject {
     
     var motionInput = CMMotionManager()
     
-    @MainActor static public let main = MotionManager()
+    static public let main = MotionManager()
 
     /// Sets the interval at which device motion updates are delivered to the motion manager.
     ///
@@ -58,19 +60,25 @@ public class MotionManager: ObservableObject {
             throw NSError(domain: "MotionManagerError", code: 0, userInfo: [NSLocalizedDescriptionKey: "Device motion is not available."])
         }
         
-        guard let queue = OperationQueue.current else {
-            throw NSError(domain: "MotionManagerError", code: 1, userInfo: [NSLocalizedDescriptionKey: "No current operation queue available."])
+        // Let Core Motion report attitude in the window's frame. On iPhone Duo the inner display is mounted a quarter
+        // turn from the chassis the sensors are fixed to, so the interface orientation alone can't map the axes;
+        // the motion body also tracks which display the app is on.
+        var hasMotionBody = false
+        if #available(iOS 27.0, *) {
+            let window = Self.activeWindowScene()?.keyWindow
+            motionInput.deviceMotionBody = window
+            hasMotionBody = window != nil
         }
-        
-        motionInput.startDeviceMotionUpdates(to: queue) { [weak self] _, _ in
-            guard let self = self else { return }
-            if let yaw = self.motionInput.yaw,
-               let pitch = self.motionInput.pitch,
-               let roll = self.motionInput.roll {
-                self.yaw = CGFloat(yaw)
-                self.pitch = CGFloat(pitch)
-                self.roll = CGFloat(roll)
-            }
+
+        // Main queue: the handler publishes to SwiftUI and reads the window scene's orientation.
+        motionInput.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            guard let self, let motion else { return }
+            let attitude = hasMotionBody
+                ? (pitch: CGFloat(motion.attitude.pitch), roll: CGFloat(motion.attitude.roll), yaw: CGFloat(motion.attitude.yaw))
+                : Self.attitude(motion.attitude.quaternion, in: Self.currentInterfaceOrientation())
+            self.yaw = attitude.yaw
+            self.pitch = attitude.pitch
+            self.roll = attitude.roll
         }
     }
     
@@ -88,16 +96,55 @@ public class MotionManager: ObservableObject {
     }
 }
 
-internal extension CMMotionManager {
-    var yaw: Double? {
-        get { deviceMotion?.attitude.yaw }
+extension MotionManager {
+    /// Expresses the device attitude in the interface's frame instead of the device body's, for systems without
+    /// `CMMotionManager.deviceMotionBody`.
+    ///
+    /// Core Motion measures pitch and roll against the device's portrait axes. When the interface is rotated
+    /// (e.g. iPad in landscape), those axes no longer match the screen, so tilting the
+    /// top edge towards the user would move the effect sideways. Rotating the attitude about the screen normal by
+    /// the interface rotation fixes that. Conjugating (rather than only rotating the body frame) also rotates the
+    /// reference frame, so yaw keeps starting near zero.
+    nonisolated static func attitude(_ quaternion: CMQuaternion,
+                         in orientation: UIInterfaceOrientation) -> (pitch: CGFloat, roll: CGFloat, yaw: CGFloat) {
+        let device = simd_quatd(ix: quaternion.x, iy: quaternion.y, iz: quaternion.z, r: quaternion.w)
+        let interfaceRotation = simd_quatd(angle: orientation.rotationFromDevice, axis: simd_double3(0, 0, 1))
+        let attitude = interfaceRotation.inverse * device * interfaceRotation
+
+        // Same Z-X'-Y'' Euler decomposition Core Motion uses for `CMAttitude`. Matrix is column-major: m[column][row].
+        let m = simd_matrix3x3(attitude)
+        let pitch = asin(min(max(m[1][2], -1), 1))
+        let roll = atan2(-m[0][2], m[2][2])
+        let yaw = atan2(-m[1][0], m[1][1])
+        return (CGFloat(pitch), CGFloat(roll), CGFloat(yaw))
     }
-    
-    var pitch: Double? {
-        get { deviceMotion?.attitude.pitch }
+
+    static func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
     }
-    
-    var roll: Double? {
-        get { deviceMotion?.attitude.roll }
+
+    static func currentInterfaceOrientation() -> UIInterfaceOrientation {
+        guard let scene = activeWindowScene() else {
+            return .portrait
+        }
+        if #available(iOS 16.0, *) {
+            return scene.effectiveGeometry.interfaceOrientation
+        } else {
+            return scene.interfaceOrientation
+        }
+    }
+}
+
+private extension UIInterfaceOrientation {
+    /// Rotation of the interface's axes relative to the device body's, about the screen normal, counter-clockwise.
+    var rotationFromDevice: Double {
+        switch self {
+        // Device top points left, so the interface's x-axis is the device's -y.
+        case .landscapeRight: -.pi / 2
+        case .landscapeLeft: .pi / 2
+        case .portraitUpsideDown: .pi
+        default: 0
+        }
     }
 }
